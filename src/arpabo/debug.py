@@ -2,8 +2,6 @@
 
 from math import exp, log
 
-from arpabo.arpa_io import get_ngram_prob
-
 
 def debug_sentence(lm, sentence: str) -> None:
     """Interactive debug mode for stepping through a sentence with the language model.
@@ -27,74 +25,39 @@ def debug_sentence(lm, sentence: str) -> None:
     print(f"Words: {words}")
     print("=" * 60)
 
+    from arpabo.lm import _prediction_events
+
     total_log_prob = 0.0
+    scored = 0
+    for i, word, is_oov in _prediction_events(words, lm.probs[0]):
+        if word is None:
+            print(f"Skipping OOV word '{words[i]}'")
+            continue
+        if is_oov:
+            print("Using <unk> for OOV word")
+        prob, order = lm._get_ngram_probability(word, words, i)
+        log_prob = log(prob) if prob > 0 else float("-inf")
+        total_log_prob += log_prob
+        scored += 1
+        print(f"Step {i + 1}: '{word}', order {order}, log probability = {log_prob:.6f}")
+        for depth in range(min(i, lm.max_order - 1), order - 1, -1):
+            history = words[i - depth : i]
+            alpha = lm._lookup_alpha(depth - 1, history)
+            print(f"  Backoff weight for {' '.join(history)} = {1.0 if alpha is None else alpha:.6f}")
 
-    for i, word in enumerate(words):
-        print(f"\nStep {i + 1}: Processing word '{word}'")
-        print("-" * 40)
-
-        # Try to find probability at each order, starting from highest
-        found_prob = False
-        used_order = -1
-
-        for order in range(min(i, lm.max_order - 1), -1, -1):
-            if order == 0:
-                # Unigram probability
-                if word in lm.probs[0]:
-                    prob = lm.probs[0][word]
-                    print(f"  Found unigram probability: P({word}) = {prob:.6f}")
-                    used_order = 0
-                    found_prob = True
-                    break
-                else:
-                    print(f"  Word '{word}' not in unigram vocabulary")
-            else:
-                # Higher-order n-gram
-                context_words = words[max(0, i - order) : i]
-                ngram_words = context_words + [word]
-
-                # Check if this n-gram exists
-                prob = get_ngram_prob(lm.probs[order], ngram_words)
-                if isinstance(prob, dict):
-                    prob = None
-
-                if prob is not None and prob > 0:
-                    print(f"  Found {order + 1}-gram probability: P({word}|{' '.join(context_words)}) = {prob:.6f}")
-
-                    # Show backoff weights for lower orders (only if discount_mass is set)
-                    if order > 0 and lm.discount_mass is not None:
-                        alpha = get_ngram_prob(lm.alphas[order - 1], context_words)
-                        if isinstance(alpha, dict):
-                            alpha = 1.0
-                        print(f"  Backoff weight α({order}) = {alpha:.6f}")
-
-                    used_order = order
-                    found_prob = True
-                    break
-                else:
-                    print(f"  {order + 1}-gram '{' '.join(ngram_words)}' not found")
-
-        if found_prob:
-            log_prob = log(prob) if prob > 0 else float("-inf")
-            total_log_prob += log_prob
-            print(f"  → Using order {used_order + 1}, log probability = {log_prob:.6f}")
-        else:
-            print(f"  → Word '{word}' not found in any n-gram order!")
-            print("  → Using OOV (out-of-vocabulary) probability")
-            # Use a small probability for unseen words
-            oov_prob = 1.0 / (lm.sum_1 + 1)  # Laplace smoothing
-            log_prob = log(oov_prob)
-            total_log_prob += log_prob
-            print(f"  → OOV log probability = {log_prob:.6f}")
-
+    if not scored:
+        print("No words to score")
+        return
     print("\n" + "=" * 60)
     print(f"Total sentence log probability: {total_log_prob:.6f}")
     print(f"Total sentence probability: {exp(total_log_prob):.2e}")
-    print(f"Perplexity: {exp(-total_log_prob / len(words)):.2f}")
+    print(f"Perplexity: {exp(-total_log_prob / scored):.2f}")
 
-    entropy, perplexity = compute_perplexity(lm)
     print("\nModel statistics:")
     print(f"  Vocabulary size: {len(lm.probs[0])}")
+    if lm.sum_1 is None:
+        return
+    entropy, perplexity = compute_perplexity(lm)
     print(f"  Total word count: {lm.sum_1}")
     print(f"  Max order: {lm.max_order}")
     print(f"  Smoothing method: {lm.smoothing_method}")
@@ -172,6 +135,7 @@ def compute_perplexity(lm) -> tuple[float, float]:
     Returns:
         (entropy, perplexity) tuple based on unigram distribution
     """
+    lm._require_counts()
     if lm.sum_1 == 0:
         return 0.0, 1.0
 
@@ -191,6 +155,7 @@ def print_stats(lm) -> None:
     Args:
         lm: ArpaBoLM instance
     """
+    lm._require_counts()
     print("Model Statistics:")
     print("=" * 50)
     print(f"Vocabulary size: {len(lm.probs[0])}")

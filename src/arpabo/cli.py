@@ -55,7 +55,7 @@ def _create_parser():
         "--smoothing-method",
         type=str,
         default=None,
-        choices=["auto", "fixed", "mle", "good_turing", "kneser_ney"],
+        choices=["katz", "auto", "fixed", "mle", "good_turing", "kneser_ney"],
         help="smoothing method (default: good_turing)",
     )
     parser.add_argument(
@@ -70,7 +70,7 @@ def _create_parser():
         help="list available presets and exit",
     )
     parser.add_argument("--debug", action="store_true", help="interactive debug mode")
-    parser.add_argument("-l", "--load-model", type=str, help="load and optionally update existing model")
+    parser.add_argument("-l", "--load-model", type=str, help="load an ARPA model for scoring or rewriting")
     parser.add_argument("-S", "--stats", action="store_true", help="show statistics and exit")
     parser.add_argument("--eval", type=str, metavar="TEST_FILE", help="evaluate model on test file")
     parser.add_argument(
@@ -84,7 +84,7 @@ def _create_parser():
         type=str,
         default="unk",
         choices=["unk", "skip", "error"],
-        help="OOV handling for evaluation: unk (default), skip, or error",
+        help="OOV handling for evaluation: unk (default, skip if <unk> is absent), skip, or error",
     )
     parser.add_argument(
         "--backoff",
@@ -125,25 +125,6 @@ def _load_or_create_model(args):
     """
     if args.load_model:
         lm = ArpaBoLM.from_arpa_file(args.load_model, verbose=args.verbose)
-
-        if args.files or args.text:
-            if args.verbose:
-                print("Updating loaded model with new training data...", file=sys.stderr)
-
-            # Update model parameters
-            if args.case:
-                lm.case = args.case
-            if args.add_start is not None:
-                lm.add_start = args.add_start
-            if args.unicode_norm is not None:
-                lm.unicode_norm = args.unicode_norm
-            if args.token_norm is not None:
-                lm.token_norm = args.token_norm
-            if args.discount_step:
-                lm.discount_step = args.discount_step
-
-            lm._read_input_data(args.files, args.text, args.word_file)
-            lm.compute()
     else:
         lm = ArpaBoLM(
             word_file=args.word_file,
@@ -394,6 +375,9 @@ def main(argv: Optional[list] = None) -> int:
             args.case = "lower"
             if args.verbose:
                 print("Demo: Using lowercase normalization", file=sys.stderr)
+
+    if args.load_model and (args.files or args.text or args.word_file or args.prune_vocab or args.orders):
+        parser.error("ARPA files lack the training counts needed to update, retrain or prune a model")
 
     # Handle uniform mode
     if args.uniform:

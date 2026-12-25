@@ -58,10 +58,12 @@ class GoodTuringSmoother(SmoothingMethod):
             prob = adjusted_count / total_count if total_count > 0 else 0.0
             probs_0[word] = min(prob, 1.0)
 
+    def _discount_ratios(self, gram_dict, order):
+        return katz_discount_ratios(self._compute_frequency_of_frequencies(gram_dict, order))
+
     def _compute_order_probabilities(self, gram_dict: Any, order: int, prob_dict: Any) -> None:
         """Compute Good-Turing probabilities for n-grams of a given order."""
-        freq_of_freq = self._compute_frequency_of_frequencies(gram_dict, order)
-        discount = katz_discount_ratios(freq_of_freq)
+        discount = self._discount_ratios(gram_dict, order)
 
         def process_ngrams(gd: Any, parent_words: list[str], current_order: int) -> None:
             if current_order == 0:

@@ -2,8 +2,7 @@
 
 import math
 
-from arpabo.arpa_io import get_ngram_prob
-from arpabo.lm import OOV_PROBABILITY, ArpaBoLM
+from arpabo.lm import ArpaBoLM, _prediction_events
 from arpabo.normalize import normalize_line
 
 
@@ -66,7 +65,7 @@ class InterpolatedModel:
 
         # Get max order and vocab from models
         self.max_order = max(models.keys())
-        self.vocab = set(list(models.values())[0].grams[0].keys())
+        self.vocab = set(next(iter(models.values())).probs[0])
 
         # Get normalization settings from first model
         first_model = list(models.values())[0]
@@ -91,37 +90,14 @@ class InterpolatedModel:
             Interpolated probability (raw probability 0-1, not log)
         """
         if word not in self.vocab:
-            # OOV word - use very small probability
-            return OOV_PROBABILITY
-
-        interpolated_prob = 0.0
-
-        for order, weight in self.weights.items():
-            model = self.models[order]
-
-            # Get appropriate context for this order
-            context_len = order - 1
-            if context_len == 0:
-                # Unigram
-                prob = model.probs[0].get(word, OOV_PROBABILITY)
-            else:
-                # Higher-order n-gram
-                order_context = context[-context_len:] if len(context) >= context_len else context
-                ngram_words = list(order_context) + [word]
-
-                # Query probability
-                prob_result = get_ngram_prob(model.probs[order - 1], ngram_words)
-
-                if isinstance(prob_result, dict) or prob_result is None or prob_result <= 0:
-                    # Not found, back off to lower order within this model
-                    # For simplicity, use unigram
-                    prob = model.probs[0].get(word, OOV_PROBABILITY)
-                else:
-                    prob = prob_result
-
-            interpolated_prob += weight * prob
-
-        return interpolated_prob
+            if "<unk>" not in self.vocab:
+                return 0.0
+            word = "<unk>"
+        words = list(context)
+        return sum(
+            weight * self.models[order]._get_ngram_probability(word, words, len(words))[0]
+            for order, weight in self.weights.items()
+        )
 
     def perplexity(self, test_corpus, oov_handling: str = "unk") -> dict:
         """
@@ -136,6 +112,7 @@ class InterpolatedModel:
         """
         total_log_prob = 0.0
         total_words = 0
+        total_events = 0
         oov_count = 0
         sentence_count = 0
 
@@ -154,15 +131,11 @@ class InterpolatedModel:
                 add_markers=self.add_start,
             )
 
-            for i, word in enumerate(words):
-                # Check if word is in vocabulary
-                if word not in self.vocab:
-                    oov_count += 1
-
-                    if oov_handling == "error":
-                        raise ValueError(f"OOV word: '{word}'")
-                    elif oov_handling == "skip":
-                        continue
+            for i, word, is_oov in _prediction_events(words or [], self.vocab, oov_handling):
+                total_events += 1
+                oov_count += is_oov
+                if word is None:
+                    continue
 
                 # Get context
                 context = tuple(words[max(0, i - self.max_order + 1) : i])
@@ -171,7 +144,7 @@ class InterpolatedModel:
                 prob = self.get_interpolated_probability(word, context)
 
                 # Convert to log10
-                log_prob = math.log10(prob) if prob > 0 else math.log10(OOV_PROBABILITY)
+                log_prob = math.log10(prob) if prob > 0 else -math.inf
 
                 total_log_prob += log_prob
                 total_words += 1
@@ -190,7 +163,7 @@ class InterpolatedModel:
             "num_sentences": sentence_count,
             "num_words": total_words,
             "num_oov": oov_count,
-            "oov_rate": oov_count / total_words if total_words > 0 else 0.0,
+            "oov_rate": oov_count / total_events,
         }
 
 
@@ -243,32 +216,12 @@ def tune_interpolation_weights(models: dict[int, ArpaBoLM], dev_corpus, max_iter
                 add_markers=first_model.add_start,
             )
 
-            for i, word in enumerate(words):
-                # Skip OOV words
-                if word not in first_model.probs[0]:
+            for i, word, _ in _prediction_events(words or [], first_model.probs[0]):
+                if word is None:
                     continue
-
-                # Get probability from each model
-                order_probs = {}
-                for order in orders:
-                    model = models[order]
-                    context_len = order - 1
-                    context = words[max(0, i - context_len) : i]
-
-                    if context_len == 0:
-                        # Unigram
-                        prob = model.probs[0].get(word, OOV_PROBABILITY)
-                    else:
-                        # Higher order
-                        ngram_words = context + [word]
-                        prob_result = get_ngram_prob(model.probs[order - 1], ngram_words)
-
-                        if isinstance(prob_result, dict) or prob_result is None or prob_result <= 0:
-                            prob = model.probs[0].get(word, OOV_PROBABILITY)
-                        else:
-                            prob = prob_result
-
-                    order_probs[order] = prob
+                order_probs = {
+                    order: model._get_ngram_probability(word, words, i)[0] for order, model in models.items()
+                }
 
                 # Compute weighted probability
                 weighted_prob = sum(weights[o] * order_probs[o] for o in orders)

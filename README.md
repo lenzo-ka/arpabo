@@ -124,8 +124,18 @@ print(f"Vocabulary: {stats['vocab_size']:,} words")
 
 - `good_turing` (default) - Best for sparse data
 - `kneser_ney` - Best for larger corpora
-- `auto` - Automatically optimizes discount mass
-- `fixed` - Fixed discount mass (use `-d 0.0` for MLE)
+- `katz` - Katz backoff with maximum-likelihood unigrams and count-dependent Good-Turing discounts for counts up to five. Sparse frequency tables use a smaller cutoff or absolute discounting.
+- `fixed` - Reserves a fixed share of probability mass for unseen successors. Set the share with `-d`.
+- `auto` - Chooses a fixed mass by maximizing held-out likelihood, then fits the full corpus. It shuffles sentences with seed 42, holds out 20% rounded down (at least one sentence), and tests multiples of `--discount-step` below one. With fewer than two sentences it keeps the initial mass. Unigrams need no discount.
+- `mle` - Maximum likelihood with zero discount.
+
+## Evaluation
+
+By default, evaluation scores unknown words as `<unk>` when the vocabulary contains it and uses that token in subsequent histories. Otherwise it skips those predictions. The report counts unknown words separately and divides by all prediction targets, including skipped words and `</s>`, excluding `<s>`. Use `--oov-handling skip` to always skip unknown words or `--oov-handling error` to reject them.
+
+ARPA files store probabilities and backoff weights. Loading supports scoring and rewriting. Adding training data, recomputing probabilities, and pruning require the original corpus.
+
+Cross-validation shuffles sentences with `seed=42` by default. The report includes the seed and the number of sentences in each test fold.
 
 ## Common Workflows
 

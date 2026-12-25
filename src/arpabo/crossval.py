@@ -1,12 +1,20 @@
 """Cross-validation utilities for robust model selection."""
 
 import math
+import random
+from typing import Optional
 
 from arpabo.lm import ArpaBoLM
 
 
 def cross_validate(
-    corpus_file: str, orders: list[int], k_folds: int = 5, smoothing_method: str = "kneser_ney", verbose: bool = False
+    corpus_file: str,
+    orders: list[int],
+    k_folds: int = 5,
+    smoothing_method: str = "kneser_ney",
+    verbose: bool = False,
+    seed: int = 42,
+    discount_mass: Optional[float] = None,
 ) -> dict[int, dict]:
     """
     Perform k-fold cross-validation to evaluate models robustly.
@@ -20,6 +28,8 @@ def cross_validate(
         k_folds: Number of folds (default: 5)
         smoothing_method: Smoothing method to use
         verbose: Enable verbose output
+        seed: Local shuffle seed shared across orders
+        discount_mass: Discount for fixed-mass models
 
     Returns:
         Dictionary mapping order → statistics:
@@ -30,6 +40,8 @@ def cross_validate(
                 "mean_cross_entropy": float,
                 "std_cross_entropy": float,
                 "mean_oov_rate": float,
+                "seed": int,
+                "fold_sizes": list[int],
                 "fold_results": [...]
             }
         }
@@ -56,24 +68,27 @@ def cross_validate(
     if len(lines) < k_folds:
         raise ValueError(f"Corpus has {len(lines)} lines but k_folds={k_folds}. Need more data.")
 
-    # Calculate fold size
-    fold_size = len(lines) // k_folds
+    random.Random(seed).shuffle(lines)
+    size, remainder = divmod(len(lines), k_folds)
+    fold_sizes = [size + (i < remainder) for i in range(k_folds)]
 
     if verbose:
         print(f"Cross-validation: {k_folds} folds, {len(lines)} sentences")
-        print(f"Fold size: ~{fold_size} sentences")
+        print(f"Seed: {seed}")
+        print(f"Fold sizes: {fold_sizes}")
         print()
 
-    results = {order: {"fold_results": []} for order in orders}
+    results = {order: {"fold_results": [], "fold_sizes": fold_sizes, "seed": seed} for order in orders}
 
     # Perform k-fold CV
-    for fold_idx in range(k_folds):
+    test_end = 0
+    for fold_idx, fold_size in enumerate(fold_sizes):
         if verbose:
             print(f"Fold {fold_idx + 1}/{k_folds}:")
 
         # Split data
-        test_start = fold_idx * fold_size
-        test_end = test_start + fold_size if fold_idx < k_folds - 1 else len(lines)
+        test_start = test_end
+        test_end += fold_size
 
         test_lines = lines[test_start:test_end]
         train_lines = lines[:test_start] + lines[test_end:]
@@ -85,13 +100,14 @@ def cross_validate(
             if verbose:
                 print(f"  Training {order}-gram...", end=" ", flush=True)
 
-            lm = ArpaBoLM(max_order=order, smoothing_method=smoothing_method, verbose=False)
-
-            # Read training portion
-            for line in train_lines:
-                lm.read_corpus_line(line)
-
-            lm.compute()
+            if smoothing_method == "uniform":
+                vocab = {word for line in train_lines for word in line.split()}
+                lm = ArpaBoLM.create_uniform(sorted(vocab))
+            else:
+                lm = ArpaBoLM(max_order=order, smoothing_method=smoothing_method, discount_mass=discount_mass)
+                for line in train_lines:
+                    lm.read_corpus_line(line)
+                lm.compute()
             fold_models[order] = lm
 
             if verbose:
@@ -102,12 +118,7 @@ def cross_validate(
             if verbose:
                 print(f"  Evaluating {order}-gram...", end=" ", flush=True)
 
-            # Create test corpus from test lines
-            from io import StringIO
-
-            test_corpus = StringIO("\n".join(test_lines))
-
-            fold_results = model.perplexity(test_corpus)
+            fold_results = model.perplexity(test_lines)
 
             results[order]["fold_results"].append(
                 {
@@ -163,7 +174,13 @@ def print_cv_results(results: dict[int, dict], k_folds: int = 5) -> None:
         results = cross_validate("corpus.txt", [1,2,3,4])
         print_cv_results(results)
     """
+    first = next(iter(results.values()))
+    if "fold_sizes" in first:
+        k_folds = len(first["fold_sizes"])
     print(f"\nCross-Validation Results ({k_folds} folds)")
+    if "fold_sizes" in first:
+        print(f"Seed: {first['seed']}")
+        print(f"Fold sizes: {first['fold_sizes']}")
     print("=" * 70)
     print(f"{'Order':<8} {'Mean PPL':>10} {'Std PPL':>10} {'Mean Entropy':>12} {'Recommendation':<20}")
     print("-" * 70)

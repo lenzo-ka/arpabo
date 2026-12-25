@@ -3,12 +3,13 @@
 import math
 import sys
 from collections import defaultdict
+from collections.abc import Collection, Iterable, Iterator
 from datetime import datetime
 from io import StringIO
 from math import log
 from typing import Any, Optional, TextIO, Union
 
-from arpabo.arpa_io import get_ngram_prob, load_arpa_file, write_arpa, write_arpa_file
+from arpabo.arpa_io import _lookup_nested, load_arpa_file, write_arpa, write_arpa_file
 from arpabo.backoff import finalize_model
 from arpabo.debug import debug_sentence, interactive_debug, print_stats
 from arpabo.normalize import normalize_line, normalize_token, normalize_unicode
@@ -17,8 +18,30 @@ from arpabo.smoothing import create_smoother
 # Author: Kevin Lenzo
 
 # Constants
-OOV_PROBABILITY = 1e-10  # Very small probability for out-of-vocabulary words
 DEFAULT_MAX_PERPLEXITY_INCREASE = 0.05  # 5% tolerance for first-pass recommendations
+
+
+def _prediction_events(
+    words: list[str], vocab: Collection[str], oov_handling: str = "unk"
+) -> Iterator[tuple[int, Optional[str], bool]]:
+    """Map unknown tokens in place so subsequent histories use the same token.
+
+    Yield (index, target or None if skipped, is_oov) for each prediction.
+    """
+    if oov_handling not in ("unk", "skip", "error"):
+        raise ValueError(f"Unknown OOV handling mode: {oov_handling}")
+    for i, word in enumerate(words):
+        if word == "<s>":
+            continue
+        if word in vocab:
+            yield i, word, False
+        elif oov_handling == "error":
+            raise ValueError(f"OOV word: '{word}'")
+        elif oov_handling == "unk" and "<unk>" in vocab:
+            words[i] = "<unk>"
+            yield i, "<unk>", True
+        else:
+            yield i, None, True
 
 
 class ArpaBoLM:
@@ -40,8 +63,9 @@ class ArpaBoLM:
 
     Smoothing methods:
     - "good_turing": Good-Turing smoothing (default, best for sparse data)
-    - "auto": Optimizes Katz backoff discount mass automatically
-    - "fixed": Uses fixed discount mass for Katz backoff (use -d 0.0 for MLE)
+    - "katz": Count-dependent Good-Turing discounts with a cutoff
+    - "auto": Selects a fixed discount mass by held-out likelihood
+    - "fixed": Reserves fixed mass for unseen words (use -d 0.0 for MLE)
     - "kneser_ney": Kneser-Ney smoothing with continuation counts
 
     Example:
@@ -119,7 +143,7 @@ class ArpaBoLM:
         if hasattr(self.smoother, "discount_mass"):
             self.discount_mass = self.smoother.discount_mass
 
-        self.sent_count = 0
+        self.sent_count: Optional[int] = 0
         self.grams: list[Any] = []
         self.counts: list[int] = []
         self.probs: list[Any] = []
@@ -136,11 +160,15 @@ class ArpaBoLM:
                 self.alphas.append(self._make_nested_defaultdict(order))
             self.counts.append(0)
 
-        self.sum_1: int = 0
+        self.sum_1: Optional[int] = 0
 
     # ========================
     # Input/Corpus Reading
     # ========================
+
+    def _require_counts(self) -> None:
+        if self.sum_1 is None:
+            raise ValueError("ARPA files lack training counts. Rebuild the model from the original corpus.")
 
     def _read_input_data(
         self, files: list[str], text_strings: Optional[list[str]] = None, word_file: Optional[str] = None
@@ -162,6 +190,7 @@ class ArpaBoLM:
         Read in a file of words to add to the model,
         if not present, with the given count (default 1)
         """
+        self._require_counts()
         if self.verbose:
             print("Reading word file:", path, file=self.logfile)
 
@@ -213,6 +242,7 @@ class ArpaBoLM:
         - Text with markers: <s> .* </s>
         - Plain text without markers
         """
+        self._require_counts()
         if self.verbose:
             print("Reading corpus file, breaking per newline.", file=self.logfile)
 
@@ -241,10 +271,18 @@ class ArpaBoLM:
                 lm.read_corpus_line(line)
             lm.compute()
         """
+        self._require_counts()
         words = self._process_corpus_line(line, self.add_start)
         if words is None:
             return False
 
+        if self.smoothing_method == "auto":
+            self.smoother.sentences.append(words)
+        self._count_sentence(words)
+        return True
+
+    def _count_sentence(self, words: list[str]) -> None:
+        """Accumulate n-grams from an already normalized sentence."""
         wc = len(words)
 
         for j in range(wc):
@@ -254,8 +292,6 @@ class ArpaBoLM:
                 else:
                     ngram_words = words[j : j + order + 1]
                     self._increment_ngram(self.grams[order], ngram_words)
-
-        return True
 
     def _traverse_ngrams(self, gram_dict: Any, order: int, callback: Any) -> None:
         """Generic helper to traverse nested n-gram structure and apply a callback.
@@ -300,6 +336,7 @@ class ArpaBoLM:
         - Backoff weights (alphas) if needed
         - Optimization (for auto method)
         """
+        self._require_counts()
         if not self.grams[0]:
             raise ValueError("No input: corpus is empty, cannot compute a model.")
 
@@ -341,6 +378,7 @@ class ArpaBoLM:
             for order, model in models.items():
                 model.write_file(f"{order}gram.arpa")
         """
+        self._require_counts()
         if not self.grams[0]:
             raise ValueError("No input: corpus is empty, cannot compute a model.")
 
@@ -372,6 +410,8 @@ class ArpaBoLM:
 
             # Share corpus statistics
             lm.sent_count = self.sent_count
+            if self.smoothing_method == "auto":
+                lm.smoother.sentences = self.smoother.sentences.copy()
 
             # Copy grams up to the requested order
             for o in range(order):
@@ -384,7 +424,7 @@ class ArpaBoLM:
 
         return models
 
-    def perplexity(self, test_corpus: TextIO, oov_handling: str = "unk") -> dict:
+    def perplexity(self, test_corpus: Iterable[str], oov_handling: str = "unk") -> dict:
         """
         Calculate perplexity on held-out test corpus.
 
@@ -395,7 +435,7 @@ class ArpaBoLM:
         Args:
             test_corpus: File handle to test data (one sentence per line)
             oov_handling: How to handle out-of-vocabulary words:
-                - "unk": Treat OOV words as <unk> token (default)
+                - "unk": Use <unk> if present, otherwise skip (default)
                 - "skip": Skip OOV words in calculation
                 - "error": Raise ValueError on OOV words
 
@@ -420,6 +460,7 @@ class ArpaBoLM:
 
         total_log_prob = 0.0
         total_words = 0
+        total_events = 0
         oov_count = 0
         sentence_count = 0
 
@@ -438,28 +479,18 @@ class ArpaBoLM:
                 add_markers=self.add_start,
             )
 
-            for i, word in enumerate(words):
-                # <s> is never a predicted event (it only ever conditions).
-                if word == "<s>":
+            for i, word, is_oov in _prediction_events(words or [], self.probs[0], oov_handling):
+                total_events += 1
+                oov_count += is_oov
+                if word is None:
                     continue
-
-                # Check if word is in vocabulary
-                if word not in self.probs[0]:
-                    oov_count += 1
-
-                    if oov_handling == "error":
-                        raise ValueError(f"OOV word: '{word}'")
-                    elif oov_handling == "skip":
-                        continue
-                    # else: handle as unk below
-
-                # Score with full ARPA backoff (always a positive linear prob).
                 prob, _ = self._get_ngram_probability(word, words, i)
-
-                total_log_prob += math.log10(prob)
+                total_log_prob += math.log10(prob) if prob > 0 else -math.inf
                 total_words += 1
 
         if total_words == 0:
+            if oov_count:
+                raise ValueError(f"No words to score. All {oov_count} prediction targets were OOV.")
             raise ValueError("No words found in test corpus")
 
         # Calculate metrics
@@ -475,7 +506,7 @@ class ArpaBoLM:
             "num_sentences": sentence_count,
             "num_words": total_words,
             "num_oov": oov_count,
-            "oov_rate": oov_count / total_words if total_words > 0 else 0.0,
+            "oov_rate": oov_count / total_events,
         }
 
     def print_perplexity_results(
@@ -518,8 +549,8 @@ class ArpaBoLM:
                 "vocab_size": int,
                 "ngram_counts": {order: count, ...},
                 "training_corpus": {
-                    "sentences": int,
-                    "tokens": int
+                    "sentences": int or None,
+                    "tokens": int or None
                 }
             }
 
@@ -588,9 +619,8 @@ class ArpaBoLM:
                 add_markers=self.add_start,
             )
 
-            for i, word in enumerate(words):
-                # Skip OOV words
-                if word not in self.probs[0]:
+            for i, word, _ in _prediction_events(words or [], self.probs[0]):
+                if word is None:
                     continue
 
                 # Find which order was used
@@ -629,29 +659,25 @@ class ArpaBoLM:
 
         Returns:
             Tuple of (probability, order_used)
-            - probability: linear probability, floored to OOV_PROBABILITY if the
-              backoff chain leaves no mass
+            - probability: linear probability, zero if no mass remains
             - order_used: highest n-gram order that supplied an explicit prob
               (1 to max_order)
         """
         max_ctx = min(position, self.max_order - 1)
         history = words[position - max_ctx : position]
-        prob, order_used = self._backoff_probability(history, word)
-        if prob is None or prob <= 0:
-            return OOV_PROBABILITY, 1
-        return prob, order_used
+        return self._backoff_probability(history, word)
 
-    def _backoff_probability(self, history: list[str], word: str) -> tuple[Optional[float], int]:
-        """Linear P(word | history) via ARPA backoff; (None, order) if no mass."""
+    def _backoff_probability(self, history: list[str], word: str) -> tuple[float, int]:
+        """Linear P(word | history) via ARPA backoff."""
         order_idx = len(history)
         ngram_words = list(history) + [word]
 
-        explicit = get_ngram_prob(self.probs[order_idx], ngram_words)
-        if not isinstance(explicit, dict) and explicit is not None and explicit > 0:
+        explicit = _lookup_nested(self.probs[order_idx], ngram_words)
+        if explicit is not None:
             return explicit, order_idx + 1
 
         if order_idx == 0:
-            return None, 1  # unigram absent -> out of vocabulary
+            return 0.0, 1  # unigram absent -> out of vocabulary
 
         # Back off: multiply by the context's backoff weight (linear alpha). A
         # context that is not present in the model has an implicit weight of 1.0
@@ -659,22 +685,11 @@ class ArpaBoLM:
         # context that reserves no backoff mass.
         alpha = self._lookup_alpha(order_idx - 1, history)
         lower_prob, lower_order = self._backoff_probability(history[1:], word)
-        if lower_prob is None:
-            return None, lower_order
-        if alpha is None:
-            alpha = 1.0
-        elif alpha <= 0:
-            return None, lower_order
-        return alpha * lower_prob, lower_order
+        return (1.0 if alpha is None else alpha) * lower_prob, lower_order
 
     def _lookup_alpha(self, order_idx: int, history: list[str]) -> Optional[float]:
         """Backoff weight for ``history`` from alphas[order_idx]; None if absent."""
-        node = self.alphas[order_idx]
-        for w in history:
-            if not isinstance(node, dict) or w not in node:
-                return None
-            node = node[w]
-        return node if not isinstance(node, dict) else None
+        return _lookup_nested(self.alphas[order_idx], history)
 
     def _get_order_used(self, word: str, words: list[str], position: int) -> int:
         """
@@ -713,9 +728,12 @@ class ArpaBoLM:
             count = stats["ngram_counts"][order]
             print(f"  {order}-grams: {count:>12,}", file=file)
         print(file=file)
-        print("Training corpus:", file=file)
-        print(f"  Sentences: {stats['training_corpus']['sentences']:>10,}", file=file)
-        print(f"  Tokens:    {stats['training_corpus']['tokens']:>10,}", file=file)
+        if self.sum_1 is None:
+            print("Training corpus: counts unavailable in ARPA", file=file)
+        else:
+            print("Training corpus:", file=file)
+            print(f"  Sentences: {stats['training_corpus']['sentences']:>10,}", file=file)
+            print(f"  Tokens:    {stats['training_corpus']['tokens']:>10,}", file=file)
 
         # Add backoff analysis if test file provided
         if test_file:
@@ -857,9 +875,9 @@ class ArpaBoLM:
 
         Note:
             - Creates unigram-only model (max_order=1)
-            - All words get log10(1/N) probability
+            - Each predictable word gets probability 1/N
             - No backoff weights needed
-            - Perplexity equals vocabulary size
+            - Perplexity equals the vocabulary size excluding <s>
         """
         # Load vocabulary
         if isinstance(vocab, str):
@@ -868,6 +886,7 @@ class ArpaBoLM:
         else:
             words = list(vocab)
 
+        words = list(dict.fromkeys(words))
         if not words:
             raise ValueError("Vocabulary cannot be empty")
 
@@ -882,13 +901,15 @@ class ArpaBoLM:
         lm = cls(max_order=1, add_start=add_start, verbose=False)
 
         # Set up uniform probabilities
-        vocab_size = len(words)
+        vocab_size = len(words) - int("<s>" in words)
+        if not vocab_size:
+            raise ValueError("Vocabulary must include a predictable word")
         uniform_prob = 1.0 / vocab_size  # Raw probability, not log
 
         # Populate grams and probs
         for word in words:
             lm.grams[0][word] = 1  # Count of 1 (doesn't matter for uniform)
-            lm.probs[0][word] = uniform_prob  # Store as raw probability
+            lm.probs[0][word] = 0.0 if word == "<s>" else uniform_prob
 
         # Set corpus statistics
         lm.sent_count = 0  # No actual corpus
@@ -934,6 +955,7 @@ class ArpaBoLM:
             after = pruned.get_statistics()
             print(f"Vocab: {before['vocab_size']} → {after['vocab_size']}")
         """
+        self._require_counts()
         if not self.grams[0]:
             raise ValueError("Model has not been trained. Call read_corpus() and compute() first.")
 

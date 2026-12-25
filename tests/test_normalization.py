@@ -5,6 +5,9 @@ For a valid backoff LM, the conditional distribution for every context sums to
 were hardcoded to 1.0 and these sums were 1.12 (GT), 1.25 (KN), 1.48 (Katz).
 """
 
+from io import StringIO
+from itertools import product
+
 import pytest
 
 from arpabo import ArpaBoLM
@@ -21,59 +24,54 @@ the cat and the dog sat
 the mat and the log
 """.strip()
 
-SMOOTHERS = ["good_turing", "kneser_ney", "fixed", "auto", "mle"]
+SMOOTHERS = ["good_turing", "kneser_ney", "katz", "fixed", "auto", "mle"]
 
 
-def _build(tmp_path, smoothing, order):
-    corpus = tmp_path / "corpus.txt"
-    corpus.write_text(CORPUS + "\n", encoding="utf-8")
+CORPORA = [CORPUS, "a b\na c\na b\nc a", "a a\na"]
+
+
+def _build(tmp_path, smoothing, order, text=CORPUS):
     out = tmp_path / "model.arpa"
-    lm = ArpaBoLM(max_order=order, smoothing_method=smoothing)
-    with open(corpus, encoding="utf-8") as f:
-        lm.read_corpus(f)
-    lm.compute()
-    lm.write_file(str(out))
-    return parse_arpa(str(out))
+    if smoothing == "uniform":
+        lm = ArpaBoLM.create_uniform(sorted(set(text.split())))
+    else:
+        lm = ArpaBoLM(max_order=order, smoothing_method=smoothing)
+        lm.read_corpus(StringIO(text))
+        lm.compute()
+    assert lm.write_file(str(out))
+    model = parse_arpa(str(out))
+    assert set(model.vocab) == {*text.split(), "<s>", "</s>"}
+    return model
 
 
 def _contexts(model, order):
-    """A representative set of contexts of length 0..order-1 drawn from the model."""
-    seen = {(): True}
-    contexts = [()]
-    for ngram in model.logprob:
-        for k in range(1, order):
-            if len(ngram) >= k:
-                ctx = ngram[:k]
-                if ctx not in seen:
-                    seen[ctx] = True
-                    contexts.append(ctx)
-    return contexts
+    for length in range(order):
+        yield from product(model.vocab, repeat=length)
 
 
-# ARPA writes log10 probabilities with 4 decimals, so a re-parsed file can only
-# be normalized to text precision; ~1e-3 still catches the pre-fix errors, which
-# ranged from 0.02 to 0.48, with a 20x margin.
-FILE_TOL = 1e-3
-
-
-@pytest.mark.parametrize("smoothing", SMOOTHERS)
+@pytest.mark.parametrize("text", CORPORA, ids=["animals", "abc", "saturated"])
+@pytest.mark.parametrize("smoothing", [*SMOOTHERS, "uniform"])
 @pytest.mark.parametrize("order", [2, 3])
-def test_context_distributions_sum_to_one(tmp_path, smoothing, order):
-    model = _build(tmp_path, smoothing, order)
-    contexts = _contexts(model, order)
-    assert contexts, "model produced no contexts"
-    for ctx in contexts:
+def test_context_distributions_sum_to_one(tmp_path, smoothing, order, text):
+    model = _build(tmp_path, smoothing, order, text)
+    # Each path has at most order log10 values rounded to four places.
+    for ctx in _contexts(model, order):
         total = model.context_sum(ctx)
-        assert total == pytest.approx(
-            1.0, abs=FILE_TOL
-        ), f"{smoothing} order={order} context={ctx!r} sums to {total:.6f}, not 1.0"
+        tolerance = 10 ** ((len(ctx) + 1) * 0.00005) - 1
+        assert total == pytest.approx(1.0, abs=tolerance), (smoothing, order, ctx, total)
+
+
+def test_saturated_history_disables_backoff(tmp_path):
+    model = _build(tmp_path, "mle", 3, CORPORA[1])
+    assert model.logbow[("a", "b")] == -99
+    assert model.prob(("a", "b"), "a") < 1e-90
 
 
 @pytest.mark.parametrize("smoothing", SMOOTHERS)
 def test_unigram_distribution_sums_to_one(tmp_path, smoothing):
     model = _build(tmp_path, smoothing, 3)
     total = model.context_sum(())
-    assert total == pytest.approx(1.0, abs=FILE_TOL), f"{smoothing} unigrams sum to {total:.6f}"
+    assert total == pytest.approx(1.0, abs=10**0.00005 - 1), f"{smoothing} unigrams sum to {total:.6f}"
 
 
 @pytest.mark.parametrize("smoothing", SMOOTHERS)

@@ -99,10 +99,12 @@ Control how out-of-vocabulary (OOV) words are handled during evaluation:
 
 ### `unk` (default)
 
-Treat OOV words with a small default probability:
+When the vocabulary contains `<unk>`, score that token and use it in the history for following words. Otherwise skip the OOV prediction. A skipped token stays in the history, so the next prediction can back off to a shorter context.
+
+Perplexity uses only scored targets. A target with zero probability gives infinite perplexity. If no targets can be scored, evaluation raises `ValueError`. The OOV count includes mapped and skipped words. The OOV rate divides that count by all prediction targets before skipping, including `</s>` and excluding `<s>`.
 
 ```bash
-arpabo model.arpa test.txt --eval --oov-handling unk
+arpabo --eval-only model.arpa test.txt --oov-handling unk
 ```
 
 ```python
@@ -114,7 +116,7 @@ results = lm.perplexity(test_file, oov_handling="unk")
 Skip OOV words in the calculation:
 
 ```bash
-arpabo model.arpa test.txt --eval --oov-handling skip
+arpabo --eval-only model.arpa test.txt --oov-handling skip
 ```
 
 ```python
@@ -126,7 +128,7 @@ results = lm.perplexity(test_file, oov_handling="skip")
 Raise an error if OOV words are encountered:
 
 ```bash
-arpabo model.arpa test.txt --eval --oov-handling error
+arpabo --eval-only model.arpa test.txt --oov-handling error
 ```
 
 ```python

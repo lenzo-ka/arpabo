@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Katz backoff uses count-dependent Good-Turing discounts through count five and keeps larger counts intact.
+- Fixed-mass discounting remains available as `fixed`, and `mle` always uses zero discount.
+- Auto selects a discount by held-out likelihood and reports the selected mass in model comparisons.
+- Histories with no lower-order mass for unseen words redistribute the discount among explicit successors.
+- Uniform models divide mass among distinct predictable words, excluding `<s>`.
+- ARPA loading preserves probabilities and backoffs without inventing training counts and rejects count-dependent operations.
+- Loaded models preserve disabled backoff and omit automatic sentence markers for markerless vocabularies.
+- Evaluation maps unknown words to `<unk>` when present, otherwise skips them and reports their count and rate.
+- Zero-probability predictions yield infinite perplexity.
+- Cross-validation shuffles with a local seed and reports that seed and the exact fold sizes.
+- Uniform cross-validation builds the vocabulary from each training fold.
+
 ## [0.4.0] - 2026-07-03
 
 ### Fixed (model correctness)

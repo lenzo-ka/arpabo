@@ -1,14 +1,13 @@
 """Model comparison and optimization utilities."""
 
 import json
-import math
 import os
 import random
 import time
-from io import StringIO
 from typing import Optional
 
 from arpabo.convert import to_pocketsphinx_binary
+from arpabo.crossval import cross_validate
 from arpabo.lm import ArpaBoLM
 
 # Constants
@@ -103,7 +102,7 @@ class ModelComparison:
 
         # Extract vocabulary from trained models
         first_model = list(self.models.values())[0]
-        vocab = list(first_model.grams[0].keys())
+        vocab = list(first_model.probs[0].keys())
 
         if self.verbose:
             print(f"Creating uniform baseline with {len(vocab)} words...")
@@ -245,7 +244,7 @@ class ModelComparison:
         manifest = {
             "corpus": self.corpus_file,
             "smoothing": self.smoothing_method,
-            "vocab_size": len(first_model.grams[0]),
+            "vocab_size": len(first_model.probs[0]),
             "models": [],
         }
 
@@ -490,7 +489,7 @@ def compare_smoothing_methods(
             print(f"{method}: PPL={metrics['perplexity']:.1f}")
     """
     if methods is None:
-        methods = ["good_turing", "kneser_ney", "auto"]  # auto = Katz backoff with auto-tuning
+        methods = ["good_turing", "kneser_ney", "auto"]
 
     if verbose:
         print(f"Comparing smoothing methods: {methods}")
@@ -565,10 +564,12 @@ def print_smoothing_comparison(results: dict[str, dict], test_file: str = "test 
             rec = "Good for sparse data"
         elif method == "kneser_ney":
             rec = "Good for general use"
+        elif method == "katz":
+            rec = "Katz backoff"
         elif method == "auto":
-            rec = "Katz (auto-tuned)"
+            rec = "Tuned fixed mass"
         elif method == "fixed":
-            rec = "Katz (fixed)"
+            rec = "Fixed mass"
         elif method == "mle":
             rec = "No smoothing"
         else:
@@ -596,6 +597,7 @@ def optimize_hyperparameters(
     verbose: bool = True,
     show_comparisons: bool = True,
     export_results: Optional[str] = None,
+    seed: int = 42,
 ) -> dict:
     """
     Find optimal language model configuration (order, smoothing method, parameters).
@@ -623,6 +625,7 @@ def optimize_hyperparameters(
         verbose: Enable detailed progress output
         show_comparisons: Display comparison tables during optimization (default: True)
         export_results: Optional path to export detailed results as JSON
+        seed: Shuffle seed for source and holdout splits
 
     Returns:
         Dictionary with optimization results:
@@ -671,7 +674,7 @@ def optimize_hyperparameters(
         result = optimize_hyperparameters(
             corpus_file="train.txt",
             orders=[1, 2, 3, 4, 5],  # Up to 5-gram
-            smoothing_methods=["good_turing", "kneser_ney", "auto"],
+            smoothing_methods=["good_turing", "kneser_ney", "auto", "fixed"],
             discount_masses=[0.3, 0.5, 0.7, 0.9],  # Finer grid
             evaluation_mode="external",
             test_file="test.txt"
@@ -710,7 +713,7 @@ def optimize_hyperparameters(
         smoothing_methods = ["good_turing", "kneser_ney"]  # Most common methods
 
     if discount_masses is None:
-        # For methods that use discount_mass (auto, fixed)
+        # Only fixed uses the external discount grid
         # Grid search increments of 0.2 from 0.5 to 0.9
         discount_masses = [0.5, 0.7, 0.9]
 
@@ -752,7 +755,7 @@ def optimize_hyperparameters(
         with open(corpus_file) as f:
             lines = [line for line in f if line.strip()]
 
-        random.shuffle(lines)
+        random.Random(seed).shuffle(lines)
         split_idx = int(len(lines) * (1 - holdout_ratio))
 
         train_lines = lines[:split_idx]
@@ -771,10 +774,10 @@ def optimize_hyperparameters(
 
         try:
             with os.fdopen(train_fd, "w") as f:
-                f.writelines(train_lines)
+                f.writelines(line.rstrip("\n") + "\n" for line in train_lines)
 
             with os.fdopen(dev_fd, "w") as f:
-                f.writelines(dev_lines)
+                f.writelines(line.rstrip("\n") + "\n" for line in dev_lines)
 
             # Use train/dev split
             train_corpus_file = train_path
@@ -794,6 +797,17 @@ def optimize_hyperparameters(
         train_corpus_file = corpus_file
         eval_file = None
 
+    def evaluate_cv(order, method, discount_mass=None):
+        results = cross_validate(train_corpus_file, [order], k_folds, method, seed=seed, discount_mass=discount_mass)
+        stats = results[order]
+        return {
+            "perplexity": stats["mean_perplexity"],
+            "cross_entropy": stats["mean_cross_entropy"],
+            "std_perplexity": stats["std_perplexity"],
+            "oov_rate": stats["mean_oov_rate"],
+            "fold_sizes": stats["fold_sizes"],
+        }
+
     # Grid search over all configurations
     all_results = []
     best_config = None
@@ -803,7 +817,7 @@ def optimize_hyperparameters(
     for _order in orders:
         for method in smoothing_methods:
             # Determine if method uses discount_mass
-            total_configs += len(discount_masses) if method in ["auto", "fixed"] else 1
+            total_configs += len(discount_masses) if method == "fixed" else 1
 
     # Add uniform baseline if requested
     if include_uniform:
@@ -828,58 +842,13 @@ def optimize_hyperparameters(
             start_time = time.time()
 
             try:
-                # Create uniform model
-                # First, get vocabulary from a quick pass through training data
-                vocab_set = set()
-                with open(train_corpus_file) as f:
-                    for line in f:
-                        words = line.strip().split()
-                        vocab_set.update(words)
-
-                # Add sentence markers
-                vocab_set.add("<s>")
-                vocab_set.add("</s>")
-                vocab = sorted(vocab_set)
-
-                uniform_lm = ArpaBoLM.create_uniform(vocab, add_start=True)
-
-                # Evaluate uniform model
                 if evaluation_mode == "source":
-                    # For cross-validation, need to evaluate on each fold
-                    with open(train_corpus_file) as f:
-                        lines = [line for line in f if line.strip()]
-
-                    fold_size = len(lines) // k_folds
-                    fold_perplexities = []
-
-                    for fold_idx in range(k_folds):
-                        test_start = fold_idx * fold_size
-                        test_end = test_start + fold_size if fold_idx < k_folds - 1 else len(lines)
-                        test_lines = lines[test_start:test_end]
-
-                        test_corpus = StringIO("\n".join(test_lines))
-                        fold_result = uniform_lm.perplexity(test_corpus)
-                        fold_perplexities.append(fold_result["perplexity"])
-
-                    mean_ppl = sum(fold_perplexities) / len(fold_perplexities)
-                    # Calculate std dev
-                    mean = mean_ppl
-                    variance = (
-                        sum((x - mean) ** 2 for x in fold_perplexities) / (len(fold_perplexities) - 1)
-                        if len(fold_perplexities) > 1
-                        else 0.0
-                    )
-                    std_ppl = math.sqrt(variance)
-
-                    eval_metrics = {
-                        "perplexity": mean_ppl,
-                        "cross_entropy": math.log2(mean_ppl),  # Approximation
-                        "std_perplexity": std_ppl,
-                    }
-                    eval_score = mean_ppl
-
+                    eval_metrics = evaluate_cv(0, "uniform")
+                    eval_score = eval_metrics["perplexity"]
                 else:
-                    # Holdout or external
+                    with open(train_corpus_file) as f:
+                        vocab = {word for line in f for word in line.split()}
+                    uniform_lm = ArpaBoLM.create_uniform(sorted(vocab))
                     with open(eval_file) as f:
                         result = uniform_lm.perplexity(f)
 
@@ -909,7 +878,7 @@ def optimize_hyperparameters(
                     print("  → Uniform baseline (lower bound)")
 
                 # Track as best if first config
-                if eval_score < best_score:
+                if best_config is None or eval_score < best_score:
                     best_score = eval_score
                     best_config = uniform_result.copy()
 
@@ -927,7 +896,7 @@ def optimize_hyperparameters(
 
             for method in smoothing_methods:
                 # Determine parameter ranges
-                param_values = discount_masses if method in ["auto", "fixed"] else [None]
+                param_values = discount_masses if method == "fixed" else [None]
 
                 method_results = []
 
@@ -945,22 +914,8 @@ def optimize_hyperparameters(
                     # Evaluate configuration
                     try:
                         if evaluation_mode == "source":
-                            # Cross-validation
-                            result = _evaluate_config_cv(
-                                corpus_file=train_corpus_file,
-                                order=order,
-                                smoothing_method=method,
-                                discount_mass=discount_mass,
-                                k_folds=k_folds,
-                                verbose=False,
-                            )
-                            eval_score = result["mean_perplexity"]
-                            eval_metrics = {
-                                "perplexity": result["mean_perplexity"],
-                                "cross_entropy": result["mean_cross_entropy"],
-                                "std_perplexity": result["std_perplexity"],
-                            }
-
+                            eval_metrics = evaluate_cv(order, method, discount_mass)
+                            eval_score = eval_metrics["perplexity"]
                         else:
                             # Holdout or external
                             result, trained_lm = _evaluate_config(
@@ -991,6 +946,7 @@ def optimize_hyperparameters(
 
                         # For auto method, capture the optimized discount_mass
                         if method == "auto" and evaluation_mode != "source" and hasattr(trained_lm, "discount_mass"):
+                            config_result["discount_mass"] = trained_lm.discount_mass
                             config_result["optimized_discount_mass"] = trained_lm.discount_mass
 
                         all_results.append(config_result)
@@ -1012,7 +968,7 @@ def optimize_hyperparameters(
                                     print(f"  → {abs(improvement):.1f}% worse than current best")
 
                         # Track best configuration
-                        if eval_score < best_score:
+                        if best_config is None or eval_score < best_score:
                             best_score = eval_score
                             best_config = config_result.copy()
 
@@ -1049,10 +1005,16 @@ def optimize_hyperparameters(
         "search_space": {
             "orders": orders,
             "smoothing_methods": smoothing_methods,
-            "discount_masses": discount_masses if any(r["discount_mass"] is not None for r in all_results) else None,
+            "discount_masses": discount_masses if "fixed" in smoothing_methods else None,
         },
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+    if evaluation_mode == "source":
+        optimization_results.update(seed=seed, fold_sizes=best_config["fold_sizes"])
+        if verbose:
+            print(f"Seed: {seed}")
+            print(f"Fold sizes: {best_config['fold_sizes']}")
 
     # Export results if requested
     if export_results:
@@ -1302,101 +1264,6 @@ def _evaluate_config(
         results = lm.perplexity(f)
 
     return results, lm
-
-
-def _evaluate_config_cv(
-    corpus_file: str,
-    order: int,
-    smoothing_method: str,
-    discount_mass: Optional[float],
-    k_folds: int,
-    verbose: bool,
-) -> dict:
-    """
-    Evaluate a single configuration using k-fold cross-validation.
-
-    Args:
-        corpus_file: Corpus file
-        order: N-gram order
-        smoothing_method: Smoothing method
-        discount_mass: Discount parameter (if applicable)
-        k_folds: Number of folds
-        verbose: Verbose output
-
-    Returns:
-        Dictionary with mean and std metrics
-    """
-    # Read corpus
-    with open(corpus_file) as f:
-        lines = [line for line in f if line.strip()]
-
-    if len(lines) < k_folds:
-        raise ValueError(f"Corpus has {len(lines)} lines but k_folds={k_folds}. Need more data.")
-
-    fold_size = len(lines) // k_folds
-
-    fold_results = []
-
-    # Perform k-fold CV
-    for fold_idx in range(k_folds):
-        # Split data
-        test_start = fold_idx * fold_size
-        test_end = test_start + fold_size if fold_idx < k_folds - 1 else len(lines)
-
-        test_lines = lines[test_start:test_end]
-        train_lines = lines[:test_start] + lines[test_end:]
-
-        # Build kwargs
-        kwargs = {"max_order": order, "smoothing_method": smoothing_method, "verbose": False}
-
-        if discount_mass is not None:
-            kwargs["discount_mass"] = discount_mass
-
-        # Train model
-        lm = ArpaBoLM(**kwargs)
-
-        for line in train_lines:
-            lm.read_corpus_line(line)
-
-        lm.compute()
-
-        # Evaluate
-        test_corpus = StringIO("\n".join(test_lines))
-        result = lm.perplexity(test_corpus)
-
-        fold_results.append(
-            {
-                "perplexity": result["perplexity"],
-                "cross_entropy": result["cross_entropy"],
-                "oov_rate": result["oov_rate"],
-            }
-        )
-
-    # Aggregate results
-    perplexities = [fr["perplexity"] for fr in fold_results]
-    entropies = [fr["cross_entropy"] for fr in fold_results]
-    oov_rates = [fr["oov_rate"] for fr in fold_results]
-
-    mean_ppl = sum(perplexities) / len(perplexities)
-    mean_entropy = sum(entropies) / len(entropies)
-    mean_oov = sum(oov_rates) / len(oov_rates)
-
-    # Calculate standard deviation
-    def std_dev(values):
-        if len(values) < 2:
-            return 0.0
-        mean = sum(values) / len(values)
-        variance = sum((x - mean) ** 2 for x in values) / (len(values) - 1)
-        return math.sqrt(variance)
-
-    return {
-        "mean_perplexity": mean_ppl,
-        "std_perplexity": std_dev(perplexities),
-        "mean_cross_entropy": mean_entropy,
-        "std_cross_entropy": std_dev(entropies),
-        "mean_oov_rate": mean_oov,
-        "fold_results": fold_results,
-    }
 
 
 def get_optimization_preset(preset: str) -> dict:
@@ -1693,7 +1560,7 @@ def plot_optimization_results(results: dict, use_matplotlib: bool = True, output
                 if has_plots:
                     ax4.set_xlabel("Discount Mass", fontsize=10)
                     ax4.set_ylabel("Perplexity", fontsize=10)
-                    ax4.set_title("Discount Mass Parameter Sensitivity (Katz Backoff)", fontsize=12, fontweight="bold")
+                    ax4.set_title("Discount Mass Parameter Sensitivity", fontsize=12, fontweight="bold")
                     ax4.legend(fontsize=8, loc="best")
                     ax4.grid(alpha=0.3)
                 else:
@@ -1763,6 +1630,9 @@ def print_optimization_results(results: dict, detailed: bool = True) -> None:
     print("=" * 70)
     print(f"Evaluation mode: {results['evaluation_mode']}")
     print(f"Corpus: {results['corpus_file']}")
+    if "fold_sizes" in results:
+        print(f"Seed: {results['seed']}")
+        print(f"Fold sizes: {results['fold_sizes']}")
     if results.get("test_file"):
         print(f"Test file: {results['test_file']}")
     print()

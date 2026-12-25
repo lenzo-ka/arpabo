@@ -86,9 +86,7 @@ class TestGetInterpolatedProbability:
         """Test OOV word handling."""
         prob = interpolated_model.get_interpolated_probability("unknown_word_xyz", ())
 
-        # Should return very small probability
-        assert prob > 0
-        assert prob < 1e-8
+        assert prob == 0.0
 
     def test_probability_range(self, interpolated_model):
         """Test that probabilities are in valid range."""
@@ -312,3 +310,14 @@ class TestInterpolationIntegration:
         results = interpolated.perplexity(test)
 
         assert results["perplexity"] > 0
+
+
+def test_interpolation_maps_oov_to_unk_in_context():
+    lm = ArpaBoLM(max_order=2)
+    lm.read_corpus(StringIO("a <unk> b\na c d"))
+    models = lm.compute_multiple_orders([1, 2])
+    mixture = InterpolatedModel(models, {1: 0.2, 2: 0.8})
+    result = mixture.perplexity(StringIO("a x b"))
+    assert result["num_oov"] == 1
+    assert result["oov_rate"] == 0.25
+    assert result["perplexity"] == mixture.perplexity(StringIO("a <unk> b"))["perplexity"]

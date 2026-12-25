@@ -125,7 +125,7 @@ def test_optimize_with_discount_masses(sample_corpus):
     results = optimize_hyperparameters(
         corpus_file=sample_corpus,
         orders=[2],
-        smoothing_methods=["auto"],
+        smoothing_methods=["fixed"],
         evaluation_mode="holdout",
         discount_masses=[0.5, 0.7],
         verbose=False,
@@ -366,3 +366,37 @@ def test_plot_optimization_results(sample_corpus, capsys):
     assert "Performance:" in captured.out
     assert "Best by N-gram Order:" in captured.out
     assert "Best by Smoothing Method:" in captured.out
+
+
+def test_source_folds_shared_by_uniform_and_trained_models(sample_corpus, capsys):
+    from arpabo.crossval import cross_validate
+
+    results = optimize_hyperparameters(
+        sample_corpus,
+        orders=[2],
+        smoothing_methods=["fixed"],
+        discount_masses=[0.3],
+        evaluation_mode="source",
+        k_folds=2,
+        include_uniform=True,
+        seed=7,
+        verbose=False,
+    )
+    assert results["seed"] == 7
+    assert results["fold_sizes"] == [3, 2]
+    assert results["results_by_order"][0][0]["oov_rate"] > 0
+    expected = cross_validate(sample_corpus, [2], 2, "fixed", seed=7, discount_mass=0.3)
+    assert results["results_by_order"][2][0]["perplexity"] == expected[2]["mean_perplexity"]
+    print_optimization_results(results, detailed=False)
+    report = capsys.readouterr().out
+    assert "Seed: 7" in report
+    assert "Fold sizes: [3, 2]" in report
+
+
+def test_auto_reports_one_tuned_model_per_order(sample_corpus):
+    results = optimize_hyperparameters(
+        sample_corpus, orders=[2], smoothing_methods=["auto"], discount_masses=[0.3, 0.7], verbose=False
+    )
+    assert len(results["all_results"]) == 1
+    best = results["best_config"]
+    assert best["discount_mass"] == best["optimized_discount_mass"]

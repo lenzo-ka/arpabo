@@ -99,8 +99,13 @@ def _alpha_for_context(lm, context: tuple[str, ...], order: int) -> float:
 
     numerator = 1.0 - seen_high
     denominator = 1.0 - seen_low
-    if numerator <= _EPS or denominator <= _EPS:
-        # Saturated context: essentially no backoff mass to distribute.
+    if numerator <= _EPS:
+        return 0.0
+    if denominator <= _EPS:
+        # No lower-order mass is available for unseen words. Return the
+        # discount to the explicit successors before processing longer histories.
+        for word in extensions:
+            extensions[word] /= seen_high
         return 0.0
     return numerator / denominator
 
