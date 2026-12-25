@@ -37,6 +37,18 @@ class TestCrossValidate:
         assert 1 in results
         assert 2 in results
 
+    def test_seeded_folds(self, corpus_file, capsys):
+        results = cross_validate(str(corpus_file), [2], k_folds=3, seed=7)
+        assert results == cross_validate(str(corpus_file), [2], k_folds=3, seed=7)
+        other = cross_validate(str(corpus_file), [2], k_folds=3, seed=8)
+        assert results[2]["fold_results"] != other[2]["fold_results"]
+        assert results[2]["seed"] == 7
+        assert results[2]["fold_sizes"] == [4, 3, 3]
+        print_cv_results(results)
+        report = capsys.readouterr().out
+        assert "Seed: 7" in report
+        assert "Fold sizes: [4, 3, 3]" in report
+
     def test_result_structure(self, corpus_file):
         """Test that results have expected structure."""
         results = cross_validate(corpus_file=str(corpus_file), orders=[2], k_folds=2, verbose=False)

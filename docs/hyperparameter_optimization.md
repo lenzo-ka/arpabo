@@ -75,7 +75,7 @@ results = optimize_hyperparameters(
 
 ### 3. Cross-Validation
 
-Most robust but slowest. Uses k-fold cross-validation on source data.
+Cross-validation shuffles sentences with a local random generator before splitting. The default seed is 42. Pass `seed` to change it. All configurations share the same folds. Results include `seed` and `fold_sizes`.
 
 ```python
 results = optimize_hyperparameters(
@@ -119,23 +119,25 @@ smoothing_methods=["good_turing", "kneser_ney", "auto"]
 smoothing_methods=["kneser_ney"]
 
 # Compare Good-Turing vs Katz backoff
-smoothing_methods=["good_turing", "auto", "fixed"]
+smoothing_methods=["good_turing", "katz"]
 ```
 
 Available methods:
 - `"good_turing"`: Good-Turing smoothing (no parameters)
 - `"kneser_ney"`: Kneser-Ney smoothing (no parameters)
-- `"auto"`: Katz backoff with optimized discount (needs discount_mass parameter)
-- `"fixed"`: Katz backoff with fixed discount (needs discount_mass parameter)
+- `"katz"` uses count-dependent Good-Turing discount ratios through count five.
+- `"fixed"` reserves the specified mass for unseen successors.
+- `"auto"` selects a fixed mass by held-out likelihood on a seeded sentence split within each training set.
+- `"mle"` uses zero discount.
 
 ### Discount Mass Parameters
 
-For methods that support discount mass (`"auto"` and `"fixed"`), specify values to try:
+Use `discount_masses` to specify the grid for `"fixed"`. The `"auto"` method runs once per order and tunes its own mass.
 
 ```python
 results = optimize_hyperparameters(
     corpus_file="corpus.txt",
-    smoothing_methods=["auto"],
+    smoothing_methods=["fixed"],
     discount_masses=[0.3, 0.5, 0.7, 0.9],
 )
 ```
@@ -304,12 +306,9 @@ best = results["best_config"]
 lm = ArpaBoLM(
     max_order=best["order"],
     smoothing_method=best["smoothing_method"],
+    discount_mass=best["discount_mass"],
     verbose=True
 )
-
-# Apply discount_mass if needed
-if best["discount_mass"] is not None:
-    lm.discount_mass = best["discount_mass"]
 
 with open("train.txt") as f:
     lm.read_corpus(f)
@@ -331,7 +330,7 @@ print("Optimizing hyperparameters...")
 results = optimize_hyperparameters(
     corpus_file="train.txt",
     orders=[1, 2, 3, 4],
-    smoothing_methods=["good_turing", "kneser_ney", "auto"],
+    smoothing_methods=["good_turing", "kneser_ney", "auto", "fixed"],
     evaluation_mode="holdout",
     holdout_ratio=0.1,
     discount_masses=[0.5, 0.7, 0.9],
@@ -351,11 +350,9 @@ print("\nTraining final model on full corpus...")
 lm = ArpaBoLM(
     max_order=best["order"],
     smoothing_method=best["smoothing_method"],
+    discount_mass=best["discount_mass"],
     verbose=True
 )
-
-if best["discount_mass"] is not None:
-    lm.discount_mass = best["discount_mass"]
 
 with open("train.txt") as f:
     lm.read_corpus(f)

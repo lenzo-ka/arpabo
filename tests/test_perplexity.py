@@ -270,3 +270,39 @@ the brown dog plays in the sunny yard"""
             assert res["perplexity"] > 0
             assert res["num_sentences"] == 1
             assert res["num_words"] > 0
+
+
+def test_unknown_token_is_scored_and_used_in_history():
+    lm = ArpaBoLM(max_order=3)
+    lm.read_corpus(StringIO("a <unk> b\na c d"))
+    lm.compute()
+    expected = lm.perplexity(StringIO("a <unk> b"))
+    actual = lm.perplexity(StringIO("a unseen b"))
+    assert actual["perplexity"] == pytest.approx(expected["perplexity"])
+    assert actual["num_oov"] == 1
+    assert actual["oov_rate"] == pytest.approx(1 / 4)
+
+
+@pytest.mark.parametrize("mode", ["unk", "skip"])
+def test_no_unknown_token_excludes_oov_from_perplexity(mode):
+    lm = ArpaBoLM.create_uniform(["a", "b"], add_start=False)
+    result = lm.perplexity(StringIO("a x y z"), oov_handling=mode)
+    assert result["num_words"] == 1
+    assert result["num_oov"] == 3
+    assert result["oov_rate"] == 0.75
+    assert result["perplexity"] == 2
+
+
+def test_zero_backoff_mass_gives_infinite_perplexity():
+    lm = ArpaBoLM(max_order=2, smoothing_method="mle")
+    lm.read_corpus_line("a b")
+    lm.compute()
+    assert lm.perplexity(StringIO("a a"))["perplexity"] == float("inf")
+
+
+def test_debug_skips_unknown_word(capsys):
+    lm = ArpaBoLM.create_uniform(["a", "b"], add_start=False)
+    lm.debug_sentence("a unseen")
+    output = capsys.readouterr().out
+    assert "Skipping OOV word 'unseen'" in output
+    assert "Perplexity: 2.00" in output

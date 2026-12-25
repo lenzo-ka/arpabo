@@ -82,3 +82,11 @@ def test_plain_build_writes_model_to_stdout(corpus, capsys):
     captured = capsys.readouterr()
     assert rc == 0
     assert "\\data\\" in captured.out
+
+
+def test_load_rejects_training_data(corpus, tmp_path, capsys):
+    model = tmp_path / "model.arpa"
+    assert main([str(corpus), "-s", "katz", "-o", str(model)]) == 0
+    with pytest.raises(SystemExit):
+        main(["--load-model", str(model), str(corpus)])
+    assert "training counts" in capsys.readouterr().err

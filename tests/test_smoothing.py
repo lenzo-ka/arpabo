@@ -141,3 +141,48 @@ class TestSmoothingComparison:
             # as smoothing methods redistribute mass differently)
             total_prob = sum(lm.probs[0].values())
             assert total_prob > 0, f"Method {method} produced zero total probability"
+
+
+def test_katz_count_dependent_ratios_and_cutoff():
+    # N1=30, N2=8, N3=2. The effective cutoff is two, with correction 3*N3/N1.
+    lm = ArpaBoLM(max_order=2, smoothing_method="katz", add_start=False)
+    counts = [1] * 30 + [2] * 8 + [3] * 2 + [6]
+    for i, count in enumerate(counts):
+        for _ in range(count):
+            lm.read_corpus_line(f"h w{i}")
+    lm.compute()
+    probs = lm.probs[1]["h"]
+    assert probs["w0"] * sum(counts) == pytest.approx((16 / 30 - 0.2) / 0.8)
+    assert probs["w30"] * sum(counts) / 2 == pytest.approx((6 / 16 - 0.2) / 0.8)
+    assert probs["w40"] == pytest.approx(6 / sum(counts))
+
+
+def test_auto_uses_held_out_predictions():
+    masses = []
+    for text in ("a b c\n" * 10, "a b c\nb c a\nc a b\na c b\nb a c\nc b a"):
+        lm = ArpaBoLM(max_order=3, smoothing_method="auto")
+        lm.read_corpus(StringIO(text))
+        lm.compute()
+        masses.append(lm.discount_mass)
+        fixed = ArpaBoLM(max_order=3, smoothing_method="fixed", discount_mass=lm.discount_mass)
+        fixed.read_corpus(StringIO(text))
+        fixed.compute()
+        assert lm.probs == fixed.probs
+        assert lm.alphas == fixed.alphas
+    assert masses == pytest.approx([0.05, 0.4])
+
+
+def test_katz_sparse_frequency_table_still_respects_cutoff():
+    lm = ArpaBoLM(max_order=2, smoothing_method="katz")
+    lm.read_corpus(StringIO("h common\n" * 6 + "h rare"))
+    lm.compute()
+    assert lm.probs[1]["h"]["common"] == pytest.approx(6 / 7)
+    assert 0 < lm.probs[1]["h"]["rare"] < 1 / 7
+
+
+def test_mle_ignores_fixed_mass():
+    lm = ArpaBoLM(max_order=2, smoothing_method="mle", discount_mass=0.5)
+    lm.read_corpus_line("a b")
+    lm.compute()
+    assert lm.probs[1]["a"]["b"] == 1.0
+    assert lm.alphas[0]["a"] == 0.0

@@ -1,7 +1,6 @@
 """ARPA format I/O for language models"""
 
 import sys
-from collections import defaultdict
 from datetime import datetime
 from math import exp, log
 from typing import Any, TextIO
@@ -37,25 +36,19 @@ def write_arpa(lm, outfile: TextIO) -> None:
     if lm.verbose:
         print("Writing output file", file=lm.logfile)
 
-    # Write corpus statistics as comment
-    corpus_stats = [
-        f"{lm.sent_count} sentences;",
-        f"{lm.sum_1} words,",
-    ]
-
-    for order in range(lm.max_order):
-        if lm.counts[order] > 0:
-            corpus_stats.append(f"{lm.counts[order]} {order + 1}-grams,")
-
-    corpus_stats.extend(
-        [
-            f"with fixed discount mass {lm.discount_mass}",
-            "with unicode normalization" if lm.unicode_norm else "",
-            "with token normalization" if lm.token_norm else "",
-        ]
-    )
-
-    print("Corpus:", " ".join(corpus_stats), file=outfile)
+    if lm.sum_1 is not None:
+        corpus_stats = [f"{lm.sent_count} sentences;", f"{lm.sum_1} words,"]
+        for order, count in enumerate(lm.counts, 1):
+            if count:
+                corpus_stats.append(f"{count} {order}-grams,")
+        corpus_stats.append(f"smoothing {lm.smoothing_method}")
+        if lm.discount_mass is not None:
+            corpus_stats.append(f"discount mass {lm.discount_mass}")
+        if lm.unicode_norm:
+            corpus_stats.append("with unicode normalization")
+        if lm.token_norm:
+            corpus_stats.append("with token normalization")
+        print("Corpus:", " ".join(corpus_stats), file=outfile)
 
     # Write data section
     print(file=outfile)
@@ -162,7 +155,10 @@ def load_arpa_file(arpa_file: str, lm_class, verbose: bool = False):
     lm.probs = []
     lm.alphas = []
     lm.counts = []
-    lm.sum_1 = 0
+    # ARPA declares table sizes, but contains no training frequencies.
+    lm.sum_1 = None
+    lm.sent_count = None
+    lm.smoothing_method = "unknown"
 
     with open(arpa_file) as f:
         lines = f.readlines()
@@ -188,11 +184,9 @@ def load_arpa_file(arpa_file: str, lm_class, verbose: bool = False):
                 while len(lm.counts) <= order:
                     lm.counts.append(0)
                     if order == 0:
-                        lm.grams.append(defaultdict(int))
                         lm.probs.append({})
                         lm.alphas.append({})
                     else:
-                        lm.grams.append(lm._make_nested_defaultdict(order))
                         lm.probs.append(lm._make_nested_defaultdict(order))
                         lm.alphas.append(lm._make_nested_defaultdict(order))
 
@@ -207,6 +201,9 @@ def load_arpa_file(arpa_file: str, lm_class, verbose: bool = False):
 
         elif reading_ngrams and current_order >= 0:
             _parse_arpa_ngram_line(lm, line, current_order)
+
+    if lm.probs:
+        lm.add_start = START in lm.probs[0] or "</s>" in lm.probs[0]
 
     if verbose:
         print(f"Loaded model with max order {lm.max_order}", file=sys.stderr)
@@ -232,22 +229,20 @@ def _parse_arpa_ngram_line(lm, line: str, current_order: int) -> None:
         return
 
     log_prob = float(parts[0])
-    prob = exp(log_prob * lm.LOG10)
+    prob = 0.0 if log_prob == NEG_LOG10 else exp(log_prob * lm.LOG10)
     words = parts[1 : 1 + n]
 
     alpha = None
     if len(parts) > 1 + n and current_order < lm.max_order - 1:
-        alpha = exp(float(parts[1 + n]) * lm.LOG10)
+        log_alpha = float(parts[1 + n])
+        alpha = 0.0 if log_alpha == NEG_LOG10 else exp(log_alpha * lm.LOG10)
 
     if n == 1:
         word = words[0]
         lm.probs[0][word] = prob
-        lm.grams[0][word] = int(prob * 1000)
-        lm.sum_1 += int(prob * 1000)
         if alpha is not None:
             lm.alphas[0][word] = alpha
     else:
         lm._set_ngram_prob(lm.probs[current_order], words, prob)
-        lm._set_ngram_prob(lm.grams[current_order], words, int(prob * 1000))
         if alpha is not None:
             lm._set_ngram_prob(lm.alphas[current_order], words, alpha)

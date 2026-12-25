@@ -3,7 +3,7 @@
 This module provides various smoothing techniques for n-gram language models:
 - Good-Turing: Uses frequency-of-frequencies
 - Kneser-Ney: Uses continuation counts with absolute discounting
-- Katz Backoff: Uses discount mass with backoff weights
+- Katz Backoff: Uses count-dependent Good-Turing discount ratios
 """
 
 from arpabo.smoothing.base import SmoothingMethod
@@ -26,10 +26,10 @@ def create_smoother(
     """Factory function to create appropriate smoother.
 
     Args:
-        method: Smoothing method name ('good_turing', 'kneser_ney', 'auto', 'fixed', 'mle')
+        method: Smoothing method name ('good_turing', 'kneser_ney', 'katz', 'auto', 'fixed', 'mle')
         max_order: Maximum n-gram order
         verbose: Verbose output
-        discount_mass: Discount mass for Katz backoff (None for auto)
+        discount_mass: Discount mass for fixed discounting
         discount_step: Step size for auto optimization
 
     Returns:
@@ -46,6 +46,9 @@ def create_smoother(
     elif method == "kneser_ney":
         return KneserNeySmoother(max_order, verbose)
 
+    elif method == "katz":
+        return KatzBackoffSmoother(max_order, verbose)
+
     elif method == "auto":
         if discount_mass is None:
             discount_mass = min(0.1 * max_order, 0.5)
@@ -54,8 +57,10 @@ def create_smoother(
         )
 
     elif method in ["fixed", "mle"]:
-        if discount_mass is None:
-            discount_mass = min(0.1 * max_order, 0.5) if method == "fixed" else 0.0
+        if method == "mle":
+            discount_mass = 0.0
+        elif discount_mass is None:
+            discount_mass = min(0.1 * max_order, 0.5)
         return KatzBackoffSmoother(max_order, verbose, discount_mass=discount_mass, auto_optimize=False)
 
     else:

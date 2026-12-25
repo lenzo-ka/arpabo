@@ -3,6 +3,8 @@
 import tempfile
 from io import StringIO
 
+import pytest
+
 from arpabo import ArpaBoLM
 
 
@@ -95,6 +97,7 @@ class TestArpaRead:
         assert a.logprob.keys() == b.logprob.keys()
         for ngram, lp in a.logprob.items():
             assert b.logprob[ngram] == lp
+        assert any(-99 < weight != 0 for weight in a.logbow.values())
         assert a.logbow.keys() == b.logbow.keys()
         for ctx, bow in a.logbow.items():
             assert b.logbow[ctx] == bow
@@ -102,7 +105,7 @@ class TestArpaRead:
     def test_numeric_vocabulary_tokens_not_corrupted(self, tmp_path):
         """Vocabulary tokens that look like numbers must survive load (finding C6)."""
         lm = ArpaBoLM(max_order=2, verbose=False)
-        lm.read_corpus(StringIO("in 1998 we met\nwe met in 1998\nin 2001 again\n"))
+        lm.read_corpus(StringIO("in 1998 we met\nwe met in 1998\nin 2001 again\n3 0.5 -1\n"))
         lm.compute()
 
         arpa = tmp_path / "m.arpa"
@@ -110,35 +113,35 @@ class TestArpaRead:
         reloaded = ArpaBoLM.from_arpa_file(str(arpa), verbose=False)
 
         # The numeric tokens are real vocabulary, not backoff weights.
-        assert "1998" in reloaded.probs[0]
+        assert {"3", "0.5", "-1", "1998"} <= reloaded.probs[0].keys()
+        assert reloaded.probs[1]["3"]["0.5"] > 0
+        assert reloaded.probs[1]["0.5"]["-1"] > 0
         assert "2001" in reloaded.probs[0]
         # The bigram (in, 1998) must survive as a bigram, not be swallowed.
         assert reloaded.probs[1]["in"]["1998"] > 0
 
-    def test_load_and_update(self):
-        # Create initial model
-        lm1 = ArpaBoLM(verbose=False)
-        lm1.read_corpus(StringIO("hello world"))
-        lm1.compute()
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".arpa", delete=False) as f:
-            arpa_path = f.name
-        lm1.write_file(arpa_path)
-
-        # Load and add more data
-        lm2 = ArpaBoLM.from_arpa_file(arpa_path, verbose=False)
-        initial_vocab_size = len(lm2.probs[0])
-
-        lm2.read_corpus(StringIO("goodbye world"))
-        lm2.compute()
-
-        # Should have new word
-        assert "goodbye" in lm2.probs[0]
-        assert len(lm2.probs[0]) > initial_vocab_size
-
-        import os
-
-        os.unlink(arpa_path)
+    def test_loaded_model_has_no_training_counts(self, tmp_path):
+        lm = ArpaBoLM()
+        lm.read_corpus_line("hello world")
+        lm.compute()
+        path = tmp_path / "model.arpa"
+        lm.write_file(str(path))
+        loaded = ArpaBoLM.from_arpa_file(str(path))
+        assert not loaded.grams
+        assert loaded.sum_1 is None
+        assert loaded.counts == lm.counts
+        assert loaded.perplexity(StringIO("hello world"))["perplexity"] > 0
+        for operation in (
+            loaded.compute,
+            lambda: loaded.compute_multiple_orders([1, 2]),
+            lambda: loaded.read_corpus(StringIO("more text")),
+            lambda: loaded.read_corpus_line("more text"),
+            lambda: loaded.read_word_file(str(path)),
+            loaded.prune_vocabulary,
+            loaded.print_stats,
+        ):
+            with pytest.raises(ValueError, match="training counts"):
+                operation()
 
 
 class TestArpaFormat:
@@ -192,3 +195,25 @@ class TestArpaFormat:
         # At least some lines should have negative log probs
         has_negative = any("-" in line.split()[0] if line.split() else False for line in ngram_lines if line)
         assert has_negative
+
+
+def test_loaded_mle_keeps_disabled_backoff(tmp_path):
+    lm = ArpaBoLM(max_order=2, smoothing_method="mle")
+    lm.read_corpus_line("a b")
+    lm.compute()
+    path = tmp_path / "mle.arpa"
+    lm.write_file(str(path))
+    loaded = ArpaBoLM.from_arpa_file(str(path))
+    assert loaded.alphas[0]["a"] == 0.0
+    assert loaded.perplexity(StringIO("a a"))["perplexity"] == float("inf")
+
+
+def test_loaded_markerless_model_uses_unk_only_for_input_words(tmp_path):
+    lm = ArpaBoLM.create_uniform(["a", "<unk>"], add_start=False)
+    path = tmp_path / "uniform.arpa"
+    lm.write_file(str(path))
+    loaded = ArpaBoLM.from_arpa_file(str(path))
+    result = loaded.perplexity(StringIO("a x"))
+    assert result["num_words"] == 2
+    assert result["num_oov"] == 1
+    assert result["oov_rate"] == 0.5

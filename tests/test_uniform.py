@@ -78,9 +78,9 @@ class TestCreateUniform:
         stats = lm.get_statistics()
         assert stats["vocab_size"] == 4
 
-        # All should have equal probability: 1/4 = 0.25
-        expected = 1.0 / 4
-        for word in ["the", "cat", "<s>", "</s>"]:
+        assert lm.probs[0]["<s>"] == 0.0
+        expected = 1.0 / 3
+        for word in ["the", "cat", "</s>"]:
             assert abs(lm.probs[0][word] - expected) < 1e-6
 
     def test_markers_not_duplicated(self):

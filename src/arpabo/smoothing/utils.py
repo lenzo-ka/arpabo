@@ -31,7 +31,7 @@ def katz_discount_ratios(freq_of_freq: dict[int, int], cutoff: int = 7) -> Calla
         d = min(max(d, 0.05), 0.95)
 
         def ratio(c: int) -> float:
-            if c <= 0:
+            if c <= 0 or c > cutoff:
                 return 1.0
             return max(c - d, 0.0) / c
 
